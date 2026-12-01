@@ -43,12 +43,14 @@ async def test_channel_sections_report_ids_names_and_starred(monkeypatch):
     assert result["team_id"] == "T123"
     assert result["section_count"] == 2
     assert result["starred_section_id"] == "S1"
-    assert result["starred_channel_ids"] == ["C1", "C2"]
+    # Membership is not duplicated at the top level: it lives on the section entry.
+    assert "starred_channel_ids" not in result
     assert "note" not in result
 
     starred, named = result["sections"]
     assert starred["id"] == "S1"
     assert starred["is_starred"] is True
+    assert starred["channel_ids"] == ["C1", "C2"]
     assert starred["next_section_id"] == "S2"
     assert named["name"] == "Customer work"
     assert named["emoji"] == "hammer_and_wrench"
@@ -76,7 +78,7 @@ async def test_channel_sections_accept_inlined_channel_ids(monkeypatch):
     assert section["id"] == "S1"
     assert section["channel_ids"] == ["C9"]
     assert section["last_updated"] == 1700
-    assert result["starred_channel_ids"] == ["C9"]
+    assert result["starred_section_id"] == "S1"
 
 
 @pytest.mark.asyncio
@@ -95,7 +97,7 @@ async def test_channel_sections_prefer_enterprise_session(monkeypatch):
 
     assert result["team_id"] == "E999"
     assert result["section_count"] == 0
-    assert result["starred_channel_ids"] is None
+    assert result["starred_section_id"] is None
     assert "no section flagged as starred" in result["note"]
 
 
@@ -161,14 +163,18 @@ async def test_metadata_only_session_reports_membership_unavailable(monkeypatch)
     assert result["section_count"] == 3
     assert result["membership_available"] is False
     assert result["starred_section_id"] == "LT35CEJ10"
-    # An empty list would read as "no starred channels"; the truth is "unknown".
-    assert result["starred_channel_ids"] is None
+    # An empty list would read as "no starred channels"; the truth is "unknown",
+    # and that signal lives only on the starred section's own entry.
+    starred = next(section for section in result["sections"] if section["is_starred"])
+    assert starred["id"] == "LT35CEJ10"
+    assert starred["channel_ids"] == []
+    assert starred["channel_ids_available"] is False
     for section in result["sections"]:
         assert section["channel_ids"] == []
         assert section["channel_ids_available"] is False
         assert section["channel_ids_next_cursor"] is None
     assert "without channel membership" in result["note"]
-    assert "null rather than an empty list" in result["note"]
+    assert "not a verified answer" in result["note"]
 
 
 @pytest.mark.asyncio
@@ -197,7 +203,8 @@ async def test_membership_page_cursor_is_preserved(monkeypatch):
     assert section["channel_ids_next_cursor"] == "abc123"
     assert result["membership_available"] is True
     # Verified empty first page, not an unknown: the cursor says more may follow.
-    assert result["starred_channel_ids"] == []
+    assert section["channel_ids"] == []
+    assert section["channel_ids_available"] is True
 
 
 @pytest.mark.asyncio
@@ -222,7 +229,7 @@ async def test_channels_objects_are_reduced_to_ids(monkeypatch):
         result = await sms.get_channel_sections()
 
     assert result["sections"][0]["channel_ids"] == ["C1", "C2"]
-    assert result["starred_channel_ids"] == ["C1", "C2"]
+    assert result["starred_section_id"] == "S1"
 
 
 @pytest.mark.asyncio
@@ -248,5 +255,5 @@ async def test_note_fires_when_only_the_starred_section_lacks_membership(monkeyp
         result = await sms.get_channel_sections()
 
     assert result["membership_available"] is True
-    assert result["starred_channel_ids"] is None
+    assert result["sections"][0]["channel_ids_available"] is False
     assert "starred section came back without its channel membership" in result["note"]

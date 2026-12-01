@@ -1408,10 +1408,11 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
     channel ids. Some sessions return section metadata only: then every section
     has ``channel_ids_available`` false, ``channel_ids_next_cursor`` is set
     where Slack pages membership, and ``membership_available`` is false.
-    ``starred_channel_ids`` carries the channels of the section Slack flags as
-    starred (type ``stars`` on a live Enterprise Grid session) and is null when
-    no such section is returned or when its membership did not come back. It is
-    never guessed, and an empty list is never inferred from an absent one.
+    The section Slack flags as starred is reported as ``starred_section_id``
+    (type ``stars`` on a live Enterprise Grid session); its channels are read
+    from that entry in ``sections`` like any other, so membership is never
+    duplicated at the top level or guessed, and an empty list is never inferred
+    from an absent one.
 
     Args:
         team_id: Workspace or enterprise id to read sections for. Defaults to
@@ -1466,9 +1467,6 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
     ]
     starred = next((section for section in sections if section["is_starred"]), None)
     membership_available = any(section["channel_ids_available"] for section in sections)
-    starred_channel_ids: list[str] | None = None
-    if starred is not None and starred["channel_ids_available"]:
-        starred_channel_ids = starred["channel_ids"]
     log(f"Listed {len(sections)} channel sections")
 
     result = {
@@ -1477,7 +1475,6 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
         "sections": sections,
         "membership_available": membership_available,
         "starred_section_id": starred["id"] if starred else None,
-        "starred_channel_ids": starred_channel_ids,
     }
     notes: list[str] = []
     if starred is None:
@@ -1489,15 +1486,14 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
     if not membership_available:
         notes.append(
             "Slack returned these sections without channel membership: channel_ids_available "
-            "is false on every section, so an empty channel_ids list is not a verified answer "
-            "and starred_channel_ids is null rather than an empty list. The sections are known "
-            "to hold channels; read channel_ids_next_cursor to page membership where Slack "
-            "supplies one."
+            "is false on every section, so an empty channel_ids list is not a verified answer. "
+            "The sections are known to hold channels; read channel_ids_next_cursor to page "
+            "membership where Slack supplies one."
         )
-    elif starred is not None and starred_channel_ids is None:
+    elif starred is not None and not starred["channel_ids_available"]:
         notes.append(
-            "The starred section came back without its channel membership, so "
-            "starred_channel_ids is null rather than an empty list."
+            "The starred section came back without its channel membership, so its channel_ids "
+            "list is not a verified answer."
         )
     if notes:
         result["note"] = " ".join(notes)
