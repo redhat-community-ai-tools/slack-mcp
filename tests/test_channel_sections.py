@@ -137,3 +137,116 @@ async def test_bot_token_does_not_claim_sidebar_sections(monkeypatch):
 
     assert "error" in result
     request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_session_reports_membership_unavailable(monkeypatch):
+    """A Grid session returned all eight sections with no channel ids at all."""
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "E030G10V24F")
+
+    async def request(url, method="POST", payload=None):
+        return {
+            "ok": True,
+            "channel_sections": [
+                {"channel_section_id": "L0BMQAJH0RH", "name": "", "type": "temporary_channels"},
+                {"channel_section_id": "LT35CEJ10", "name": "", "type": "stars"},
+                {"channel_section_id": "LT4ESBMR9", "name": "Channels", "type": "channels"},
+            ],
+        }
+
+    with patch.object(sms, "make_request", side_effect=request):
+        result = await sms.get_channel_sections()
+
+    assert result["section_count"] == 3
+    assert result["membership_available"] is False
+    assert result["starred_section_id"] == "LT35CEJ10"
+    # An empty list would read as "no starred channels"; the truth is "unknown".
+    assert result["starred_channel_ids"] is None
+    for section in result["sections"]:
+        assert section["channel_ids"] == []
+        assert section["channel_ids_available"] is False
+        assert section["channel_ids_next_cursor"] is None
+    assert "without channel membership" in result["note"]
+    assert "null rather than an empty list" in result["note"]
+
+
+@pytest.mark.asyncio
+async def test_membership_page_cursor_is_preserved(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "T123")
+
+    async def request(url, method="POST", payload=None):
+        return {
+            "ok": True,
+            "channel_sections": [
+                {
+                    "channel_section_id": "S1",
+                    "name": "Starred",
+                    "type": "stars",
+                    "channel_ids_page": {"channel_ids": [], "next_cursor": "abc123"},
+                }
+            ],
+        }
+
+    with patch.object(sms, "make_request", side_effect=request):
+        result = await sms.get_channel_sections()
+
+    section = result["sections"][0]
+    assert section["channel_ids_available"] is True
+    assert section["channel_ids_next_cursor"] == "abc123"
+    assert result["membership_available"] is True
+    # Verified empty first page, not an unknown: the cursor says more may follow.
+    assert result["starred_channel_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_channels_objects_are_reduced_to_ids(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "T123")
+
+    async def request(url, method="POST", payload=None):
+        return {
+            "ok": True,
+            "channel_sections": [
+                {
+                    "channel_section_id": "S1",
+                    "name": "Starred",
+                    "type": "stars",
+                    "channels": [{"id": "C1"}, "C2", {"name": "no-id"}],
+                }
+            ],
+        }
+
+    with patch.object(sms, "make_request", side_effect=request):
+        result = await sms.get_channel_sections()
+
+    assert result["sections"][0]["channel_ids"] == ["C1", "C2"]
+    assert result["starred_channel_ids"] == ["C1", "C2"]
+
+
+@pytest.mark.asyncio
+async def test_note_fires_when_only_the_starred_section_lacks_membership(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "T123")
+
+    async def request(url, method="POST", payload=None):
+        return {
+            "ok": True,
+            "channel_sections": [
+                {"channel_section_id": "S1", "name": "", "type": "stars"},
+                {
+                    "channel_section_id": "S2",
+                    "name": "Channels",
+                    "type": "channels",
+                    "channel_ids_page": {"channel_ids": ["C1"]},
+                },
+            ],
+        }
+
+    with patch.object(sms, "make_request", side_effect=request):
+        result = await sms.get_channel_sections()
+
+    assert result["membership_available"] is True
+    assert result["starred_channel_ids"] is None
+    assert "starred section came back without its channel membership" in result["note"]

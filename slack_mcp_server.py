@@ -1325,27 +1325,46 @@ CHANNEL_SECTION_ERRORS = frozenset({
 })
 
 
-def _channel_section_ids(section: dict[str, Any]) -> list[str]:
-    """Channel IDs of one sidebar section, from either response shape.
+def _coerce_channel_ids(raw: list[Any]) -> list[str]:
+    """Channel IDs from a list of IDs or of ``{"id": ...}`` objects."""
+    channel_ids: list[str] = []
+    for item in raw:
+        value = item
+        if isinstance(item, dict):
+            value = item.get("id") or item.get("channel_id")
+        if value:
+            channel_ids.append(str(value))
+    return channel_ids
+
+
+def _section_membership(section: dict[str, Any]) -> tuple[list[str], bool, str | None]:
+    """Channel IDs of one sidebar section, whether membership came back, and any cursor.
 
     users.channelSections.list returns them nested in
-    ``channel_ids_page.channel_ids``; an inlined ``channel_ids`` list is also
-    accepted so a shape change upstream does not empty the result.
+    ``channel_ids_page.channel_ids``; an inlined ``channel_ids`` list, or a
+    ``channels`` list, is also accepted so a shape change upstream does not
+    empty the result. Some sessions return section metadata with no membership
+    at all, so an empty list is reported as verified only when the response
+    actually carried a membership container. Any ``next_cursor`` on the page
+    object is preserved, so a caller can page membership instead of reading an
+    empty first page as an empty section.
     """
-    inline = section.get("channel_ids")
-    if isinstance(inline, list):
-        return [str(channel_id) for channel_id in inline if channel_id]
+    for key in ("channel_ids", "channels"):
+        inline = section.get(key)
+        if isinstance(inline, list):
+            return _coerce_channel_ids(inline), True, None
     page = section.get("channel_ids_page")
     if isinstance(page, dict):
         nested = page.get("channel_ids")
-        if isinstance(nested, list):
-            return [str(channel_id) for channel_id in nested if channel_id]
-    return []
+        channel_ids = _coerce_channel_ids(nested) if isinstance(nested, list) else []
+        cursor = page.get("next_cursor") or page.get("cursor")
+        return channel_ids, True, str(cursor) if cursor else None
+    return [], False, None
 
 
 def _normalize_channel_section(section: dict[str, Any], position: int) -> dict[str, Any]:
     """Flatten one users.channelSections.list entry into a stable shape."""
-    channel_ids = _channel_section_ids(section)
+    channel_ids, channel_ids_available, next_cursor = _section_membership(section)
     section_id = section.get("channel_section_id") or section.get("id") or ""
     section_type = section.get("type") or section.get("section_type") or ""
     name = section.get("name") or ""
@@ -1359,6 +1378,8 @@ def _normalize_channel_section(section: dict[str, Any], position: int) -> dict[s
         "type": section_type,
         "channel_ids": channel_ids,
         "channel_count": len(channel_ids),
+        "channel_ids_available": channel_ids_available,
+        "channel_ids_next_cursor": next_cursor,
         "position": position,
         "is_starred": is_starred,
     }
@@ -1375,7 +1396,7 @@ def _normalize_channel_section(section: dict[str, Any], position: int) -> dict[s
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
 async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
-    """List the user's personal sidebar sections and the channels in each.
+    """List the user's personal sidebar sections, with membership when returned.
 
     Uses Slack's users.channelSections.list client endpoint — the per-user
     sidebar API behind sections and the "Starred" area. Like client.counts and
@@ -1384,9 +1405,13 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
 
     Read-only: it lists sections and never creates, renames, reorders, fills or
     deletes one. Each section reports its id, name, type, emoji, position and
-    channel ids; ``starred_channel_ids`` carries the channels of the section
-    Slack flags as starred, and is null when this session returns no such
-    section (it is never guessed).
+    channel ids. Some sessions return section metadata only: then every section
+    has ``channel_ids_available`` false, ``channel_ids_next_cursor`` is set
+    where Slack pages membership, and ``membership_available`` is false.
+    ``starred_channel_ids`` carries the channels of the section Slack flags as
+    starred (type ``stars`` on a live Enterprise Grid session) and is null when
+    no such section is returned or when its membership did not come back. It is
+    never guessed, and an empty list is never inferred from an absent one.
 
     Args:
         team_id: Workspace or enterprise id to read sections for. Defaults to
@@ -1440,21 +1465,42 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
         if isinstance(section, dict)
     ]
     starred = next((section for section in sections if section["is_starred"]), None)
+    membership_available = any(section["channel_ids_available"] for section in sections)
+    starred_channel_ids: list[str] | None = None
+    if starred is not None and starred["channel_ids_available"]:
+        starred_channel_ids = starred["channel_ids"]
     log(f"Listed {len(sections)} channel sections")
 
     result = {
         "team_id": resolved_team_id,
         "section_count": len(sections),
         "sections": sections,
+        "membership_available": membership_available,
         "starred_section_id": starred["id"] if starred else None,
-        "starred_channel_ids": starred["channel_ids"] if starred else None,
+        "starred_channel_ids": starred_channel_ids,
     }
+    notes: list[str] = []
     if starred is None:
-        result["note"] = (
+        notes.append(
             "This session returned no section flagged as starred. The starred set is not "
             "reconstructed from another source: Slack's search API has no star modifier and "
             "stars.list is retired, so an absent section means no starred channels were reported."
         )
+    if not membership_available:
+        notes.append(
+            "Slack returned these sections without channel membership: channel_ids_available "
+            "is false on every section, so an empty channel_ids list is not a verified answer "
+            "and starred_channel_ids is null rather than an empty list. The sections are known "
+            "to hold channels; read channel_ids_next_cursor to page membership where Slack "
+            "supplies one."
+        )
+    elif starred is not None and starred_channel_ids is None:
+        notes.append(
+            "The starred section came back without its channel membership, so "
+            "starred_channel_ids is null rather than an empty list."
+        )
+    if notes:
+        result["note"] = " ".join(notes)
     return result
 
 
