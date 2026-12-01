@@ -1363,7 +1363,7 @@ def _section_membership(section: dict[str, Any]) -> tuple[list[str], bool, str |
 
 
 def _normalize_channel_section(section: dict[str, Any], position: int) -> dict[str, Any]:
-    """Flatten one users.channelSections.list entry into a stable shape."""
+    """Flatten one Slack sidebar section entry into a stable shape."""
     channel_ids, channel_ids_available, next_cursor = _section_membership(section)
     section_id = section.get("channel_section_id") or section.get("id") or ""
     section_type = section.get("type") or section.get("section_type") or ""
@@ -1398,10 +1398,11 @@ def _normalize_channel_section(section: dict[str, Any], position: int) -> dict[s
 async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
     """List the user's personal sidebar sections, with membership when returned.
 
-    Uses Slack's users.channelSections.list client endpoint — the per-user
-    sidebar API behind sections and the "Starred" area. Like client.counts and
-    client.userBoot it is not part of the public Web API and is not available
-    to bot tokens, so it needs the browser-session (xoxc + xoxd) auth.
+    Uses Slack's client.channels web-client endpoint, whose response includes
+    each section's channel IDs. Falls back to users.channelSections.list when
+    that response shape is unavailable. These are private web-client endpoints,
+    not part of the public Web API, and require browser-session (xoxc + xoxd)
+    authentication.
 
     Read-only: it lists sections and never creates, renames, reorders, fills or
     deletes one. Each section reports its id, name, type, emoji, position and
@@ -1422,7 +1423,7 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
     if SLACK_BOT_TOKEN:
         return {
             "error": "Sidebar sections require browser-session authentication "
-            "(xoxc + xoxd); Slack does not expose users.channelSections.list to bot tokens."
+            "(xoxc + xoxd); Slack does not expose its sidebar client endpoints to bot tokens."
         }
 
     resolved_team_id = team_id.strip() or SLACK_TEAM_ID
@@ -1435,25 +1436,43 @@ async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
         if not resolved_team_id:
             return {"error": "auth.test returned no team or enterprise id."}
 
-    data = await make_request(
-        f"{SLACK_API_BASE}/users.channelSections.list", payload={"team_id": resolved_team_id}
-    )
-    if not data or not data.get("ok"):
-        slack_error = data.get("error", "unknown_error") if data else "no_response"
-        log(f"Error listing channel sections: {slack_error}")
-        result: dict[str, Any] = {
-            "error": f"Slack rejected users.channelSections.list: {slack_error}",
-            "slack_error": slack_error,
-            "team_id": resolved_team_id,
-        }
-        if slack_error in CHANNEL_SECTION_ERRORS:
-            result["hint"] = (
-                "This endpoint needs a browser-session (xoxc + xoxd) token for the user whose "
-                "sidebar is being read; bot tokens and app-scoped user tokens are rejected."
-            )
-        return result
+    data = await make_request(f"{SLACK_API_BASE}/client.channels")
+    raw_sections: Any = None
+    if data and data.get("ok"):
+        sections_container = data.get("sections")
+        if isinstance(sections_container, dict):
+            raw_sections = sections_container.get("channel_sections")
 
-    raw_sections = data.get("channel_sections")
+    # client.channels includes the sidebar membership map. The older endpoint
+    # remains a fallback for Slack deployments where that client response is
+    # unavailable or has a different shape.
+    if not isinstance(raw_sections, list):
+        fallback = await make_request(
+            f"{SLACK_API_BASE}/users.channelSections.list",
+            payload={"team_id": resolved_team_id},
+        )
+        if fallback and fallback.get("ok"):
+            data = fallback
+            raw_sections = fallback.get("channel_sections")
+        else:
+            slack_error = (
+                (fallback or data or {}).get("error", "unknown_error")
+                if data or fallback
+                else "no_response"
+            )
+            log(f"Error listing channel sections: {slack_error}")
+            result: dict[str, Any] = {
+                "error": f"Slack rejected the sidebar section request: {slack_error}",
+                "slack_error": slack_error,
+                "team_id": resolved_team_id,
+            }
+            if slack_error in CHANNEL_SECTION_ERRORS:
+                result["hint"] = (
+                    "This endpoint needs a browser-session (xoxc + xoxd) token for the user whose "
+                    "sidebar is being read; bot tokens and app-scoped user tokens are rejected."
+                )
+            return result
+
     if not isinstance(raw_sections, list):
         return {
             "error": "Slack did not return a channel section list.",
