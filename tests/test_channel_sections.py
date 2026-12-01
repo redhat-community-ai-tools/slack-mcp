@@ -1,0 +1,139 @@
+"""Sidebar section results come from the browser-session endpoint, never guessed."""
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+import slack_mcp_server as sms
+
+
+@pytest.mark.asyncio
+async def test_channel_sections_report_ids_names_and_starred(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "T123")
+    calls = []
+
+    async def request(url, method="POST", payload=None):
+        calls.append((url.rsplit("/", 1)[-1], method, payload))
+        return {
+            "ok": True,
+            "channel_sections": [
+                {
+                    "channel_section_id": "S1",
+                    "name": "Starred",
+                    "type": "stars",
+                    "emoji": "",
+                    "next_channel_section_id": "S2",
+                    "channel_ids_page": {"channel_ids": ["C1", "C2"]},
+                },
+                {
+                    "channel_section_id": "S2",
+                    "name": "Customer work",
+                    "type": "custom",
+                    "emoji": "hammer_and_wrench",
+                    "channel_ids_page": {"channel_ids": []},
+                },
+            ],
+        }
+
+    with patch.object(sms, "make_request", side_effect=request):
+        result = await sms.get_channel_sections()
+
+    assert calls == [("users.channelSections.list", "POST", {"team_id": "T123"})]
+    assert result["team_id"] == "T123"
+    assert result["section_count"] == 2
+    assert result["starred_section_id"] == "S1"
+    assert result["starred_channel_ids"] == ["C1", "C2"]
+    assert "note" not in result
+
+    starred, named = result["sections"]
+    assert starred["id"] == "S1"
+    assert starred["is_starred"] is True
+    assert starred["next_section_id"] == "S2"
+    assert named["name"] == "Customer work"
+    assert named["emoji"] == "hammer_and_wrench"
+    assert named["position"] == 1
+    assert named["channel_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_channel_sections_accept_inlined_channel_ids(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "T123")
+
+    async def request(url, method="POST", payload=None):
+        return {
+            "ok": True,
+            "channel_sections": [
+                {"id": "S1", "name": "Starred", "channel_ids": ["C9"], "last_updated": 1700}
+            ],
+        }
+
+    with patch.object(sms, "make_request", side_effect=request):
+        result = await sms.get_channel_sections()
+
+    section = result["sections"][0]
+    assert section["id"] == "S1"
+    assert section["channel_ids"] == ["C9"]
+    assert section["last_updated"] == 1700
+    assert result["starred_channel_ids"] == ["C9"]
+
+
+@pytest.mark.asyncio
+async def test_channel_sections_prefer_enterprise_session(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "")
+
+    async def request(url, method="POST", payload=None):
+        if url.endswith("/auth.test"):
+            return {"ok": True, "team_id": "T123", "enterprise_id": "E999"}
+        assert payload == {"team_id": "E999"}
+        return {"ok": True, "channel_sections": []}
+
+    with patch.object(sms, "make_request", side_effect=request):
+        result = await sms.get_channel_sections()
+
+    assert result["team_id"] == "E999"
+    assert result["section_count"] == 0
+    assert result["starred_channel_ids"] is None
+    assert "no section flagged as starred" in result["note"]
+
+
+@pytest.mark.asyncio
+async def test_channel_sections_surface_slack_scope_error(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "T123")
+
+    with patch.object(sms, "make_request", new_callable=AsyncMock) as request:
+        request.return_value = {"ok": False, "error": "missing_scope"}
+        result = await sms.get_channel_sections()
+
+    assert result["slack_error"] == "missing_scope"
+    assert "missing_scope" in result["error"]
+    assert "hint" in result
+    request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_channel_sections_report_missing_section_list(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    monkeypatch.setattr(sms, "SLACK_TEAM_ID", "T123")
+
+    with patch.object(sms, "make_request", new_callable=AsyncMock) as request:
+        request.return_value = {"ok": True}
+        result = await sms.get_channel_sections()
+
+    assert result == {
+        "error": "Slack did not return a channel section list.",
+        "team_id": "T123",
+    }
+
+
+@pytest.mark.asyncio
+async def test_bot_token_does_not_claim_sidebar_sections(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "xoxb-test")
+    with patch.object(sms, "make_request", new_callable=AsyncMock) as request:
+        result = await sms.get_channel_sections()
+
+    assert "error" in result
+    request.assert_not_awaited()
