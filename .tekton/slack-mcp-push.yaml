@@ -596,6 +596,9 @@ spec:
       optional: true
   taskRunTemplate:
     serviceAccountName: build-pipeline-slack-mcp
+    podTemplate:
+      imagePullSecrets:
+      - name: redhat-appstudio-staginguser-pull-secret
   workspaces:
   - name: git-auth
     secret:
