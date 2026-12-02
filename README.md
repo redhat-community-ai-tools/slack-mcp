@@ -20,6 +20,11 @@ This MCP server transforms your Slack workspace into an AI-accessible environmen
 **Channel Management**
 
 - List, join, create, and rename channels
+- List personal sidebar sections, including the section Slack flags as starred,
+  with channel membership when the session returns it (some sessions return
+  section metadata only, so an empty channel list is never taken as an empty
+  section; browser-session auth only; uses Slack's `users.channelSections.list`
+  endpoint, which is not part of the public Web API)
 - Look up channel IDs by name
 - Invite users to channels
 

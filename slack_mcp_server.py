@@ -1312,6 +1312,213 @@ async def list_joined_channels(
     return all_channels
 
 
+# Auth/availability errors for Slack's private web-client endpoints. Surfaced
+# verbatim so a caller sees the real cause instead of an empty sidebar.
+CHANNEL_SECTION_ERRORS = frozenset({
+    "not_allowed_token_type",
+    "missing_scope",
+    "invalid_auth",
+    "not_authed",
+    "enterprise_is_restricted",
+    "unknown_method",
+    "method_not_supported_for_channel_type",
+})
+
+
+def _coerce_channel_ids(raw: list[Any]) -> list[str]:
+    """Channel IDs from a list of IDs or of ``{"id": ...}`` objects."""
+    channel_ids: list[str] = []
+    for item in raw:
+        value = item
+        if isinstance(item, dict):
+            value = item.get("id") or item.get("channel_id")
+        if value:
+            channel_ids.append(str(value))
+    return channel_ids
+
+
+def _section_membership(section: dict[str, Any]) -> tuple[list[str], bool, str | None]:
+    """Channel IDs of one sidebar section, whether membership came back, and any cursor.
+
+    users.channelSections.list returns them nested in
+    ``channel_ids_page.channel_ids``; an inlined ``channel_ids`` list, or a
+    ``channels`` list, is also accepted so a shape change upstream does not
+    empty the result. Some sessions return section metadata with no membership
+    at all, so an empty list is reported as verified only when the response
+    actually carried a membership container. Any ``next_cursor`` on the page
+    object is preserved, so a caller can page membership instead of reading an
+    empty first page as an empty section.
+    """
+    for key in ("channel_ids", "channels"):
+        inline = section.get(key)
+        if isinstance(inline, list):
+            return _coerce_channel_ids(inline), True, None
+    page = section.get("channel_ids_page")
+    if isinstance(page, dict):
+        nested = page.get("channel_ids")
+        channel_ids = _coerce_channel_ids(nested) if isinstance(nested, list) else []
+        cursor = page.get("next_cursor") or page.get("cursor")
+        return channel_ids, True, str(cursor) if cursor else None
+    return [], False, None
+
+
+def _normalize_channel_section(section: dict[str, Any], position: int) -> dict[str, Any]:
+    """Flatten one Slack sidebar section entry into a stable shape."""
+    channel_ids, channel_ids_available, next_cursor = _section_membership(section)
+    section_id = section.get("channel_section_id") or section.get("id") or ""
+    section_type = section.get("type") or section.get("section_type") or ""
+    name = section.get("name") or ""
+    is_starred = section_type.strip().lower() in ("starred", "stars") or name.strip().lower() in (
+        "starred",
+        "stars",
+    )
+    entry: dict[str, Any] = {
+        "id": str(section_id),
+        "name": name,
+        "type": section_type,
+        "channel_ids": channel_ids,
+        "channel_count": len(channel_ids),
+        "channel_ids_available": channel_ids_available,
+        "channel_ids_next_cursor": next_cursor,
+        "position": position,
+        "is_starred": is_starred,
+    }
+    if "emoji" in section:
+        entry["emoji"] = section.get("emoji") or ""
+    if section.get("next_channel_section_id"):
+        entry["next_section_id"] = section["next_channel_section_id"]
+    for stamp in ("last_updated", "updated_at", "last_update"):
+        if section.get(stamp):
+            entry["last_updated"] = section[stamp]
+            break
+    return entry
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+async def get_channel_sections(team_id: str = "") -> dict[str, Any]:
+    """List the user's personal sidebar sections, with membership when returned.
+
+    Uses Slack's client.channels web-client endpoint, whose response includes
+    each section's channel IDs. Falls back to users.channelSections.list when
+    that response shape is unavailable. These are private web-client endpoints,
+    not part of the public Web API, and require browser-session (xoxc + xoxd)
+    authentication.
+
+    Read-only: it lists sections and never creates, renames, reorders, fills or
+    deletes one. Each section reports its id, name, type, emoji, position and
+    channel ids. Some sessions return section metadata only: then every section
+    has ``channel_ids_available`` false, ``channel_ids_next_cursor`` is set
+    where Slack pages membership, and ``membership_available`` is false.
+    The section Slack flags as starred is reported as ``starred_section_id``
+    (type ``stars`` on a live Enterprise Grid session); its channels are read
+    from that entry in ``sections`` like any other, so membership is never
+    duplicated at the top level or guessed, and an empty list is never inferred
+    from an absent one.
+
+    Args:
+        team_id: Workspace or enterprise id to read sections for. Defaults to
+            SLACK_TEAM_ID, else the enterprise id from auth.test (sections are
+            per-user per-enterprise on Enterprise Grid), else its team id.
+    """
+    if SLACK_BOT_TOKEN:
+        return {
+            "error": "Sidebar sections require browser-session authentication "
+            "(xoxc + xoxd); Slack does not expose its sidebar client endpoints to bot tokens."
+        }
+
+    resolved_team_id = team_id.strip() or SLACK_TEAM_ID
+    if not resolved_team_id:
+        auth = await make_request(f"{SLACK_API_BASE}/auth.test")
+        if not auth or not auth.get("ok"):
+            error_msg = auth.get("error", "Unknown error") if auth else "No response from Slack API"
+            return {"error": f"Could not determine the authenticated team: {error_msg}"}
+        resolved_team_id = auth.get("enterprise_id") or auth.get("team_id") or ""
+        if not resolved_team_id:
+            return {"error": "auth.test returned no team or enterprise id."}
+
+    data = await make_request(f"{SLACK_API_BASE}/client.channels")
+    raw_sections: Any = None
+    if data and data.get("ok"):
+        sections_container = data.get("sections")
+        if isinstance(sections_container, dict):
+            raw_sections = sections_container.get("channel_sections")
+
+    # client.channels includes the sidebar membership map. The older endpoint
+    # remains a fallback for Slack deployments where that client response is
+    # unavailable or has a different shape.
+    if not isinstance(raw_sections, list):
+        fallback = await make_request(
+            f"{SLACK_API_BASE}/users.channelSections.list",
+            payload={"team_id": resolved_team_id},
+        )
+        if fallback and fallback.get("ok"):
+            data = fallback
+            raw_sections = fallback.get("channel_sections")
+        else:
+            slack_error = (
+                (fallback or data or {}).get("error", "unknown_error")
+                if data or fallback
+                else "no_response"
+            )
+            log(f"Error listing channel sections: {slack_error}")
+            result: dict[str, Any] = {
+                "error": f"Slack rejected the sidebar section request: {slack_error}",
+                "slack_error": slack_error,
+                "team_id": resolved_team_id,
+            }
+            if slack_error in CHANNEL_SECTION_ERRORS:
+                result["hint"] = (
+                    "This endpoint needs a browser-session (xoxc + xoxd) token for the user whose "
+                    "sidebar is being read; bot tokens and app-scoped user tokens are rejected."
+                )
+            return result
+
+    if not isinstance(raw_sections, list):
+        return {
+            "error": "Slack did not return a channel section list.",
+            "team_id": resolved_team_id,
+        }
+
+    sections = [
+        _normalize_channel_section(section, position)
+        for position, section in enumerate(raw_sections)
+        if isinstance(section, dict)
+    ]
+    starred = next((section for section in sections if section["is_starred"]), None)
+    membership_available = any(section["channel_ids_available"] for section in sections)
+    log(f"Listed {len(sections)} channel sections")
+
+    result = {
+        "team_id": resolved_team_id,
+        "section_count": len(sections),
+        "sections": sections,
+        "membership_available": membership_available,
+        "starred_section_id": starred["id"] if starred else None,
+    }
+    notes: list[str] = []
+    if starred is None:
+        notes.append(
+            "This session returned no section flagged as starred. The starred set is not "
+            "reconstructed from another source: Slack's search API has no star modifier and "
+            "stars.list is retired, so an absent section means no starred channels were reported."
+        )
+    if not membership_available:
+        notes.append(
+            "Slack returned these sections without channel membership: channel_ids_available "
+            "is false on every section, so an empty channel_ids list is not a verified answer. "
+            "The sections are known to hold channels; read channel_ids_next_cursor to page "
+            "membership where Slack supplies one."
+        )
+    elif starred is not None and not starred["channel_ids_available"]:
+        notes.append(
+            "The starred section came back without its channel membership, so its channel_ids "
+            "list is not a verified answer."
+        )
+    if notes:
+        result["note"] = " ".join(notes)
+    return result
+
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
 async def get_unread_direct_messages(limit: int = 20) -> dict[str, Any]:
     """List unread 1:1 DMs and their messages without marking them read.
