@@ -323,25 +323,90 @@ def parse_timestamp(date_str: str, is_end_of_range: bool = False) -> str:
         return ""
 
 
-def _load_user_cache() -> None:
-    """Load user cache from disk."""
+# True once the on-disk handle cache has been checked against the workspace
+# identity and merged in; until then the file is neither read nor overwritten.
+_user_cache_loaded = False
+
+# Workspace the server-side token belongs to ({"team_id", "enterprise_id"}),
+# from auth.test. The persisted user caches are tagged with it so a data dir or
+# volume shared by servers for different workspaces never serves another
+# workspace's users. None until resolved.
+_workspace_identity: dict[str, str] | None = None
+_workspace_identity_lock = asyncio.Lock()
+
+
+def _has_server_side_token() -> bool:
+    """True when the server authenticates with its own token rather than per-request headers."""
+    return bool(SLACK_BOT_TOKEN or _get_session_tokens_from_env())
+
+
+async def _get_workspace_identity() -> dict[str, str] | None:
+    """Workspace of the server-side token, from auth.test, resolved once per process.
+
+    Returns None, and the persisted user caches are then neither read nor
+    written, when there is no server-side token (per-request header auth can
+    serve several workspaces from one process) or auth.test fails. A failure
+    is not remembered, so the next call retries.
+    """
+    global _workspace_identity
+    if _workspace_identity is not None or not _has_server_side_token():
+        return _workspace_identity
+    async with _workspace_identity_lock:
+        if _workspace_identity is None:
+            auth = await make_request(f"{SLACK_API_BASE}/auth.test")
+            if auth and auth.get("ok") and auth.get("team_id"):
+                _workspace_identity = {
+                    "team_id": auth["team_id"],
+                    "enterprise_id": auth.get("enterprise_id") or "",
+                }
+            else:
+                error = auth.get("error", "no team_id") if auth else "no response"
+                log(f"auth.test failed ({error}); not using the on-disk user caches")
+    return _workspace_identity
+
+
+async def _ensure_user_cache_loaded() -> None:
+    """Merge the on-disk handle cache into memory once the workspace is known."""
+    global _user_cache_loaded
+    if _user_cache_loaded:
+        return
+    identity = await _get_workspace_identity()
+    if identity is None:
+        return
+    _load_user_cache(identity)
+    _user_cache_loaded = True
+
+
+def _load_user_cache(identity: dict[str, str]) -> None:
+    """Merge the on-disk handle cache into memory if it was written for `identity`'s workspace.
+
+    Files from another workspace, and untagged files from older versions, are
+    ignored; the next save replaces them.
+    """
     global _user_cache
 
     try:
         if USER_CACHE_FILE.exists():
             with open(USER_CACHE_FILE, 'r') as f:
-                _user_cache = json.load(f)
-            log(f"Loaded {len(_user_cache)} user handles from cache")
+                data = json.load(f)
+            if data.get("workspace") != identity or not isinstance(data.get("users"), dict):
+                log("Ignoring user handle cache written for another workspace or by an older version")
+                return
+            # Handles resolved in this process before the load are newer; keep them.
+            _user_cache = {**data["users"], **_user_cache}
+            log(f"Loaded {len(data['users'])} user handles from cache")
     except Exception as e:
         log(f"Error loading user cache: {e}")
-        _user_cache = {}
 
 
 def _save_user_cache() -> None:
-    """Save user cache to disk."""
+    """Save user cache to disk, tagged with its workspace."""
+    if not _user_cache_loaded:
+        return  # workspace unknown: don't overwrite a file we have not checked
+    payload = {"workspace": _workspace_identity, "users": _user_cache}
     try:
         with open(USER_CACHE_FILE, 'w') as f:
-            json.dump(_user_cache, f, indent=2)
+            json.dump(payload, f, indent=2)
             os.fchmod(f.fileno(), 0o660)
     except Exception as e:
         log(f"Error saving user cache: {e}")
@@ -349,12 +414,16 @@ def _save_user_cache() -> None:
 
 
 
-def _load_reverse_user_cache() -> tuple[list[dict[str, str]], datetime | None]:
-    """Load the reverse user cache from disk. Returns (users, fetched_at) or ([], None) if stale or missing."""
+def _load_reverse_user_cache(identity: dict[str, str]) -> tuple[list[dict[str, str]], datetime | None]:
+    """Load the reverse user cache from disk. Returns (users, fetched_at), or ([], None) if
+    stale, missing, or written for a workspace other than `identity`'s."""
     try:
         if REVERSE_USER_CACHE_FILE.exists():
             with open(REVERSE_USER_CACHE_FILE, 'r') as f:
                 data = json.load(f)
+            if data.get("workspace") != identity:
+                log("Ignoring reverse user cache written for another workspace or by an older version")
+                return [], None
             fetched_at = datetime.fromisoformat(data.get("fetched_at", "2000-01-01T00:00:00+00:00"))
             age_hours = (datetime.now(timezone.utc) - fetched_at).total_seconds() / 3600
             if age_hours < REVERSE_CACHE_TTL_HOURS:
@@ -371,10 +440,14 @@ def _save_reverse_user_cache(users: list[dict[str, str]]) -> None:
     """Save the reverse user cache to disk with a timestamp.
 
     Emails are excluded from the persisted payload to avoid storing PII on disk.
+    The payload is tagged with the workspace; nothing is saved while it is unknown.
     """
+    if _workspace_identity is None:
+        return
     try:
         sanitized = [{k: v for k, v in u.items() if k != "email"} for u in users]
         data = {
+            "workspace": _workspace_identity,
             "fetched_at": datetime.now(timezone.utc).isoformat(),
             "users": sanitized,
         }
@@ -395,7 +468,10 @@ async def _fetch_all_users() -> list[dict[str, str]]:
         if age_hours < REVERSE_CACHE_TTL_HOURS:
             return _reverse_user_memory_cache
 
-    cached, fetched_at = _load_reverse_user_cache()
+    # Resolves the workspace, and loads the handle cache before it is re-saved below.
+    await _ensure_user_cache_loaded()
+    identity = _workspace_identity
+    cached, fetched_at = _load_reverse_user_cache(identity) if identity else ([], None)
     if cached:
         _reverse_user_memory_cache = cached
         _reverse_user_memory_cache_time = fetched_at
@@ -468,6 +544,8 @@ async def get_user_handle(user_id: str) -> str:
 
     if not user_id:
         return ""
+
+    await _ensure_user_cache_loaded()
 
     # Check cache first
     if user_id in _user_cache:
@@ -1944,7 +2022,7 @@ async def search_channel_messages(
 
 
 def main() -> None:
-    _load_user_cache()
+    # The on-disk user caches are loaded lazily, once auth.test has identified the workspace.
     if SLACK_BOT_TOKEN:
         if not SLACK_BOT_TOKEN.startswith("xoxb-"):
             log("Warning: SLACK_BOT_TOKEN does not start with xoxb- — is this a valid bot token?")
