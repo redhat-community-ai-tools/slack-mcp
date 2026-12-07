@@ -27,6 +27,7 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(sms, "_user_cache_loaded", False)
     monkeypatch.setattr(sms, "_workspace_identity", None)
     monkeypatch.setattr(sms, "_workspace_identity_lock", asyncio.Lock())
+    monkeypatch.setattr(sms, "_workspace_identity_failed_at", None)
     monkeypatch.setattr(sms, "_reverse_user_memory_cache", [])
     monkeypatch.setattr(sms, "_reverse_user_memory_cache_time", None)
     monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "xoxb-test")
@@ -59,6 +60,12 @@ def write_reverse(path, workspace, users, age=timedelta(0)):
     if workspace is not None:
         data["workspace"] = workspace
     path.write_text(json.dumps(data))
+
+
+def expire_identity_backoff():
+    """Pretend the last failed auth.test was longer ago than the retry backoff."""
+    sms._workspace_identity_failed_at = (
+        asyncio.get_running_loop().time() - sms.WORKSPACE_IDENTITY_RETRY_S - 1)
 
 
 CACHED_USERS = [{"id": "UOLD", "handle": "old", "real_name": "Old", "display_name": "old"}]
@@ -169,6 +176,7 @@ class TestHandleCache:
         calls = []
         monkeypatch.setattr(sms, "make_request", fake_slack(calls, auth=None))
         await sms.get_user_handle("U1")
+        expire_identity_backoff()
         monkeypatch.setattr(sms, "make_request", fake_slack(calls, auth=TEAM_A))
         await sms.get_user_handle("U2")
         assert calls.count("auth.test") == 2
@@ -184,6 +192,7 @@ class TestHandleCache:
 
         monkeypatch.setattr(sms, "make_request", all_down)
         assert await sms.get_user_handle("U9") == "U9"  # placeholder while Slack is unreachable
+        expire_identity_backoff()
         monkeypatch.setattr(sms, "make_request", fake_slack([], auth=TEAM_A))
         assert await sms.get_user_handle("U9") == "nine"
 
@@ -202,6 +211,62 @@ class TestHandleCache:
             await sms.get_user_handle(uid)
         await sms._fetch_all_users()
         assert calls.count("auth.test") == 1
+
+
+@pytest.mark.asyncio
+class TestIdentityFailureBackoff:
+    """A failing auth.test must not be retried on every lookup (CodeRabbit on #91)."""
+
+    async def test_failed_auth_test_is_not_retried_inside_backoff_window(self, monkeypatch):
+        sms._user_cache.update({"U5": "five", "U6": "six"})
+        calls = []
+        monkeypatch.setattr(sms, "make_request", fake_slack(calls, auth=None))
+        ids = ["U5", "U6", "U1", "U2", "U3"] * 20  # cached handles and misses, as history rendering does
+        await asyncio.gather(*(sms.get_user_handle(u) for u in ids))
+        for u in ("U7", "U8"):
+            await sms.get_user_handle(u)
+        await sms._fetch_all_users()
+        assert calls.count("auth.test") == 1
+
+    async def test_retry_after_backoff_loads_disk_cache(self, monkeypatch):
+        sms.USER_CACHE_FILE.write_text(json.dumps({"workspace": TEAM_A, "users": {"U9": "nine"}}))
+        calls = []
+        monkeypatch.setattr(sms, "make_request", fake_slack(calls, auth=None))
+        await sms.get_user_handle("U1")
+        expire_identity_backoff()
+        monkeypatch.setattr(sms, "make_request", fake_slack(calls, auth=TEAM_A))
+        assert await sms.get_user_handle("U9") == "nine"
+        assert calls.count("auth.test") == 2
+        assert "users.info" not in calls[calls.index("auth.test", 1):]
+        saved = json.loads(sms.USER_CACHE_FILE.read_text())
+        assert saved["workspace"] == TEAM_A and saved["users"]["U9"] == "nine"
+
+    async def test_cached_handles_return_without_a_request(self, monkeypatch):
+        sms._user_cache["U5"] = "five"
+
+        async def no_requests(url, method="POST", payload=None):
+            raise AssertionError(f"unexpected request {url}")
+
+        monkeypatch.setattr(sms, "make_request", no_requests)
+        assert await sms.get_user_handle("U5") == "five"
+
+    async def test_cached_handles_do_not_wait_for_an_identity_attempt(self, monkeypatch):
+        sms._user_cache["U5"] = "five"
+        release, started = asyncio.Event(), asyncio.Event()
+
+        async def slow_auth(url, method="POST", payload=None):
+            if url.endswith("auth.test"):
+                started.set()
+                await release.wait()
+                return {"ok": True, "team_id": "TAAAA"}
+            return {"ok": True, "user": {"name": "one", "profile": {}}}
+
+        monkeypatch.setattr(sms, "make_request", slow_auth)
+        miss = asyncio.create_task(sms.get_user_handle("U1"))
+        await started.wait()  # the miss holds the identity lock, waiting on auth.test
+        assert await asyncio.wait_for(sms.get_user_handle("U5"), timeout=1.0) == "five"
+        release.set()
+        assert await miss == "one"
 
 
 @pytest.mark.asyncio

@@ -333,6 +333,11 @@ _user_cache_loaded = False
 # workspace's users. None until resolved.
 _workspace_identity: dict[str, str] | None = None
 _workspace_identity_lock = asyncio.Lock()
+# Event-loop time of the last failed auth.test. Another attempt waits
+# WORKSPACE_IDENTITY_RETRY_S so a failing auth.test is not repeated (and, on a
+# 429, not slept on) for every user lookup.
+_workspace_identity_failed_at: float | None = None
+WORKSPACE_IDENTITY_RETRY_S = 60.0
 
 
 def _has_server_side_token() -> bool:
@@ -345,23 +350,34 @@ async def _get_workspace_identity() -> dict[str, str] | None:
 
     Returns None, and the persisted user caches are then neither read nor
     written, when there is no server-side token (per-request header auth can
-    serve several workspaces from one process) or auth.test fails. A failure
-    is not remembered, so the next call retries.
+    serve several workspaces from one process) or auth.test fails. After a
+    failure, calls return None without a request until
+    WORKSPACE_IDENTITY_RETRY_S has passed, then the next call retries.
     """
-    global _workspace_identity
-    if _workspace_identity is not None or not _has_server_side_token():
+    global _workspace_identity, _workspace_identity_failed_at
+
+    def backing_off() -> bool:
+        return (_workspace_identity_failed_at is not None
+                and asyncio.get_running_loop().time() - _workspace_identity_failed_at
+                < WORKSPACE_IDENTITY_RETRY_S)
+
+    if _workspace_identity is not None or not _has_server_side_token() or backing_off():
         return _workspace_identity
     async with _workspace_identity_lock:
-        if _workspace_identity is None:
+        # Re-check: another caller may have resolved it, or failed, while we waited.
+        if _workspace_identity is None and not backing_off():
             auth = await make_request(f"{SLACK_API_BASE}/auth.test")
             if auth and auth.get("ok") and auth.get("team_id"):
                 _workspace_identity = {
                     "team_id": auth["team_id"],
                     "enterprise_id": auth.get("enterprise_id") or "",
                 }
+                _workspace_identity_failed_at = None
             else:
+                _workspace_identity_failed_at = asyncio.get_running_loop().time()
                 error = auth.get("error", "no team_id") if auth else "no response"
-                log(f"auth.test failed ({error}); not using the on-disk user caches")
+                log(f"auth.test failed ({error}); not using the on-disk user caches, "
+                    f"retrying in {WORKSPACE_IDENTITY_RETRY_S:.0f}s")
     return _workspace_identity
 
 
@@ -547,6 +563,12 @@ async def get_user_handle(user_id: str) -> str:
 
     if not user_id:
         return ""
+
+    # A real handle already in memory needs no workspace check. Placeholders from
+    # failed lookups (handle == id) fall through, so the disk cache can replace them.
+    cached = _user_cache.get(user_id)
+    if cached and cached != user_id:
+        return cached
 
     await _ensure_user_cache_loaded()
 
