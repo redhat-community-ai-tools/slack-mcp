@@ -392,8 +392,11 @@ def _load_user_cache(identity: dict[str, str]) -> None:
             if data.get("workspace") != identity or not isinstance(data.get("users"), dict):
                 log("Ignoring user handle cache written for another workspace or by an older version")
                 return
-            # Handles resolved in this process before the load are newer; keep them.
-            _user_cache = {**data["users"], **_user_cache}
+            # Handles resolved in this process before the load are newer and win, but
+            # failed-lookup placeholders (handle == id) don't override a real cached handle.
+            merged = dict(data["users"])
+            merged.update({k: v for k, v in _user_cache.items() if v != k or k not in merged})
+            _user_cache = merged
             log(f"Loaded {len(data['users'])} user handles from cache")
     except Exception as e:
         log(f"Error loading user cache: {e}")

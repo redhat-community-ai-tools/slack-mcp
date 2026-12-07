@@ -176,6 +176,25 @@ class TestHandleCache:
         assert saved["workspace"] == TEAM_A
         assert set(saved["users"]) == {"U1", "U2"}  # in-memory entries survive the late load
 
+    async def test_failed_lookup_placeholder_does_not_override_cached_handle(self, monkeypatch):
+        sms.USER_CACHE_FILE.write_text(json.dumps({"workspace": TEAM_A, "users": {"U9": "nine"}}))
+
+        async def all_down(url, method="POST", payload=None):
+            return None
+
+        monkeypatch.setattr(sms, "make_request", all_down)
+        assert await sms.get_user_handle("U9") == "U9"  # placeholder while Slack is unreachable
+        monkeypatch.setattr(sms, "make_request", fake_slack([], auth=TEAM_A))
+        assert await sms.get_user_handle("U9") == "nine"
+
+    async def test_first_walk_keeps_cached_handles_on_disk(self, monkeypatch):
+        """With no startup load, the walk's save must not drop handles already on disk."""
+        sms.USER_CACHE_FILE.write_text(json.dumps({"workspace": TEAM_A, "users": {"U9": "nine"}}))
+        monkeypatch.setattr(sms, "make_request", fake_slack([], auth=TEAM_A, users=("U1",)))
+        await sms._fetch_all_users()
+        saved = json.loads(sms.USER_CACHE_FILE.read_text())
+        assert saved == {"workspace": TEAM_A, "users": {"U9": "nine", "U1": "dU1"}}
+
     async def test_auth_test_runs_once_per_process(self, monkeypatch):
         calls = []
         monkeypatch.setattr(sms, "make_request", fake_slack(calls, auth=TEAM_A))
