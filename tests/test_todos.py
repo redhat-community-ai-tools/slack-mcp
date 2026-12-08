@@ -201,6 +201,9 @@ async def test_todos_include_completed_pages_to_exhaustion(monkeypatch):
     # Both pages fetched: 1 open + 2 completed, not just the first page's riders.
     assert listing_calls == 2
     assert [todo["state"] for todo in result["todos"]] == ["to_do", "completed", "completed"]
+    # The list ran to exhaustion: no cap, no continuation cursor offered.
+    assert "incomplete" not in result
+    assert "next_cursor" not in result
 
 
 @pytest.mark.asyncio
@@ -243,6 +246,84 @@ async def test_todos_surface_slack_rejection(monkeypatch):
 
     assert "error" in result
     assert "invalid_arguments" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_todos_report_incomplete_with_cursor_at_the_page_cap(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    listing_calls = 0
+
+    async def request(url, method="POST", payload=None):
+        nonlocal listing_calls
+        if url.endswith("/saved.list"):
+            listing_calls += 1
+            return {
+                "ok": True,
+                "saved_items": [_saved_item("C1", "10.0001")],
+                # Far more items than the 20-page cap can fetch.
+                "counts": {"todo_count": 1000, "uncompleted_count": 1000, "total_count": 1000},
+                "response_metadata": {"next_cursor": "more"},
+            }
+        if url.endswith("/auth.test"):
+            return {"ok": True, "url": "https://example.slack.com"}
+        if url.endswith("/conversations.info"):
+            return {"ok": True, "channel": {"id": payload["channel"], "name": "general"}}
+        return {"ok": True, "messages": [{"ts": "10.0001", "text": "a", "user": "U1"}]}
+
+    with patch.object(sms, "make_request", side_effect=request):
+        with patch.object(sms, "get_user_handle", new_callable=AsyncMock, return_value="alice"):
+            result = await sms.get_todos(limit=5, include_completed=True)
+
+    # The cap stops paging rather than looping forever...
+    assert listing_calls == 20
+    # ...and says so instead of presenting a partial list as exhaustive.
+    assert result["incomplete"] is True
+    assert result["next_cursor"] == "more"
+    # Truncated stays about open to-dos vs limit; incomplete is independent.
+    assert result["truncated"] is True
+    assert len(result["todos"]) == 5
+
+
+@pytest.mark.asyncio
+async def test_todos_resume_from_a_continuation_cursor(monkeypatch):
+    monkeypatch.setattr(sms, "SLACK_BOT_TOKEN", "")
+    pages = {
+        "cont": {
+            "ok": True,
+            "saved_items": [_saved_item("C2", "20.0002")],
+            "counts": {"todo_count": 1, "uncompleted_count": 1, "total_count": 3},
+            "response_metadata": {"next_cursor": "last"},
+        },
+        "last": {
+            "ok": True,
+            "saved_items": [_saved_item("C3", "30.0003", todo_state="completed")],
+            "counts": {"todo_count": 1, "uncompleted_count": 1, "total_count": 3},
+        },
+    }
+    listing_payloads = []
+
+    async def request(url, method="POST", payload=None):
+        if url.endswith("/saved.list"):
+            listing_payloads.append(dict(payload))
+            return pages[payload["cursor"]]
+        if url.endswith("/auth.test"):
+            return {"ok": True, "url": "https://example.slack.com"}
+        if url.endswith("/conversations.info"):
+            return {"ok": True, "channel": {"id": payload["channel"], "name": "general"}}
+        return {"ok": True, "messages": [{"ts": "20.0002", "text": "a", "user": "U1"}]}
+
+    with patch.object(sms, "make_request", side_effect=request):
+        with patch.object(sms, "get_user_handle", new_callable=AsyncMock, return_value="alice"):
+            result = await sms.get_todos(include_completed=True, cursor="cont")
+
+    # Listing resumes after the items the earlier call already returned.
+    assert listing_payloads[0].get("cursor") == "cont"
+    assert listing_payloads[0].get("filter") == "todo_with_completed"
+    assert listing_payloads[1].get("cursor") == "last"
+    assert [todo["state"] for todo in result["todos"]] == ["to_do", "completed"]
+    # The resumed portion ran to exhaustion: no cap, no continuation needed.
+    assert "incomplete" not in result
+    assert "next_cursor" not in result
 
 
 @pytest.mark.asyncio

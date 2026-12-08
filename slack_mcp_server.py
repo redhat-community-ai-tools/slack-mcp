@@ -1664,7 +1664,9 @@ def _iso_utc(epoch: int | None) -> str | None:
 
 
 @_register_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
-async def get_todos(limit: int = 50, include_completed: bool = False) -> dict[str, Any]:
+async def get_todos(
+    limit: int = 50, include_completed: bool = False, cursor: str = ""
+) -> dict[str, Any]:
     """List the user's Slack To-dos (the saved-items to-do list).
 
     Returns each to-do with its state (``to_do`` / ``completed``), created,
@@ -1680,6 +1682,10 @@ async def get_todos(limit: int = 50, include_completed: bool = False) -> dict[st
         limit: Max open to-dos to return (1-50).
         include_completed: Also include completed to-dos, paged exhaustively
             and not counted against limit.
+        cursor: Continuation cursor from an earlier result that stopped at
+            the pagination safety cap; lists the items after those already
+            returned. Reuse the include_completed value of that earlier
+            call, since the cursor belongs to that filtered list.
     """
     if SLACK_BOT_TOKEN:
         return {
@@ -1699,31 +1705,41 @@ async def get_todos(limit: int = 50, include_completed: bool = False) -> dict[st
 
     items: list[dict[str, Any]] = []
     counts: dict[str, Any] = {}
-    cursor = ""
+    next_cursor = cursor
     pages = 0
+    listed_all = False
+    # Safety cap: 20 pages of 50 items. A longer list stops here and is
+    # reported as incomplete with a continuation cursor, rather than being
+    # presented as an exhaustive result.
     while pages < 20:
-        if cursor:
-            payload["cursor"] = cursor
+        if next_cursor:
+            payload["cursor"] = next_cursor
         data = await make_request(f"{SLACK_API_BASE}/saved.list", payload=payload)
         if not data or not data.get("ok"):
             error_msg = (data or {}).get("error", "unknown_error") if data else "no_response"
             return {"error": f"Slack rejected the to-do list request: {error_msg}"}
         counts = data.get("counts") or counts
         items.extend(data.get("saved_items", []))
-        cursor = (data.get("response_metadata") or {}).get("next_cursor") or ""
+        next_cursor = (data.get("response_metadata") or {}).get("next_cursor") or ""
         pages += 1
-        if not cursor:
+        if not next_cursor:
+            listed_all = True
             break
         if include_completed:
             # Completed to-dos only ride along on the todo_with_completed
-            # pages, so keep paging until the whole list is fetched.
+            # pages, so keep paging until the whole list is fetched. The
+            # totals count items from the start of the list, so when
+            # resuming from a cursor this break does not fire and paging
+            # simply runs to exhaustion.
             target = counts.get("total_count") or 0
             if target and len(items) >= target:
+                listed_all = True
                 break
         else:
             todo_seen = sum(1 for i in items if i.get("todo_state") == "to_do")
             target = max(counts.get("todo_count") or 0, counts.get("uncompleted_count") or 0)
             if target and todo_seen >= target:
+                listed_all = True
                 break
 
     open_items = sorted(
@@ -1733,8 +1749,8 @@ async def get_todos(limit: int = 50, include_completed: bool = False) -> dict[st
     done_items = [i for i in items if i.get("todo_state") != "to_do"]
     selected = open_items[:limit]
     if include_completed:
-        # Completed to-dos were paged to exhaustion; limit caps the open
-        # to-dos, not the completed riders.
+        # Completed to-dos were fetched with the whole list (or up to the
+        # safety cap); limit caps the open to-dos, not the completed riders.
         selected += done_items
 
     auth = await make_request(f"{SLACK_API_BASE}/auth.test")
@@ -1780,6 +1796,14 @@ async def get_todos(limit: int = 50, include_completed: bool = False) -> dict[st
         "todos": todos,
         "truncated": len(open_items) > limit,
     }
+    if not listed_all:
+        result["incomplete"] = True
+        result["next_cursor"] = next_cursor
+        result["note"] = (
+            "Stopped at the 20-page pagination safety cap with more items "
+            "available; call get_todos again with next_cursor (and the same "
+            "include_completed value) to list the remaining items."
+        )
     if not include_completed and done_items:
         result["completed_available"] = len(done_items)
     log(f"Listed {len(todos)} To-dos ({counts.get('uncompleted_count', '?')} open)")
