@@ -281,7 +281,7 @@ Example configuration for running with Podman:
 
 The `-v slack-mcp-data:/app/data` mount keeps the user cache (`/app/data` is `SLACK_MCP_DATA` in the image) in a named volume. Without it, `--rm` discards the cache when the session ends, so every new session walks the whole `users.list` directory again — several minutes on large workspaces, during which `resolve_user_id` blocks. With the volume, a session started within the 24h cache TTL loads the cache from disk instead. `scripts/setup-slack-mcp.py` adds this mount to the wrapper it generates.
 
-The cache is not tagged with a workspace, so give each workspace its own volume (for example `slack-mcp-data-<workspace>`) if you run servers for more than one. The same applies to `SLACK_MCP_DATA` outside containers. Emails are not written to the cache, so a session that loads it matches users by handle, name, or full email address (via `users.lookupByEmail`), but not by the bare part before the `@`.
+If you run servers for more than one workspace, give each workspace its own volume (for example `slack-mcp-data-<workspace>`). The cache is tagged with its workspace, so a server never loads another workspace's cache, but servers sharing one volume overwrite each other's cache and neither gets reused. The same applies to `SLACK_MCP_DATA` outside containers. Emails are not written to the cache, so a session that loads it matches users by handle, name, or full email address (via `users.lookupByEmail`), but not by the bare part before the `@`.
 
 ## Activity logging
 
