@@ -22,6 +22,9 @@ def isolated_caches(monkeypatch, tmp_path):
 def _fake_pages(n, calls, on_request=None):
     """users.list stand-in returning n one-user pages; records each call."""
     async def fake_request(url, method="POST", payload=None):
+        if url.endswith("/auth.test"):
+            # Workspace lookup for the cache tag (#91); not a users.list page.
+            return {"ok": True, "team_id": "T0"}
         i = len(calls)
         calls.append(i)
         if on_request:
