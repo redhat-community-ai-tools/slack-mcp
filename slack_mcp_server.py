@@ -1890,24 +1890,37 @@ async def send_dm(
     unfurl_links: bool = True,
     unfurl_media: bool = True,
     blocks: str = "",
-) -> bool:
-    """Send a direct message to a user. Optionally pass Block Kit blocks as a JSON string for rich formatting (e.g. nested lists via rich_text blocks). When blocks is provided, message is used as the plaintext fallback."""
+) -> dict:
+    """Send a direct message to a user. Optionally pass Block Kit blocks as a JSON string for rich formatting (e.g. nested lists via rich_text blocks). When blocks is provided, message is used as the plaintext fallback.
+
+    Returns a dict {"ok": bool, "channel": str, "ts": str}. On success, "channel" is the DM's channel ID and "ts" is the sent message's timestamp; together they identify the message, e.g. pass them to post_message as channel_id and thread_ts to reply in a thread. On failure both are empty strings.
+    """
     _deny_if_read_only()
     await log_to_slack(f"Sending direct message to user <@{user_id}>: {message}")
     url = f"{SLACK_API_BASE}/conversations.open"
     payload = {"users": user_id, "return_dm": True}
     data = await make_request(url, payload=payload)
-    if data and data.get("ok"):
-        result = await post_message(
-            data.get("channel", {}).get("id"),
-            message,
-            skip_log=True,
-            unfurl_links=unfurl_links,
-            unfurl_media=unfurl_media,
-            blocks=blocks,
-        )
-        return bool(result.get("ok"))
-    return False
+    if not data or not data.get("ok"):
+        error_msg = data.get("error", "Unknown error") if data else "No response from Slack API"
+        log(f"Error opening DM: {error_msg}")
+        return {"ok": False, "channel": "", "ts": ""}
+
+    channel_id = (data.get("channel") or {}).get("id")
+    if not channel_id:
+        log("Error: No channel ID returned from conversations.open")
+        return {"ok": False, "channel": "", "ts": ""}
+
+    result = await post_message(
+        channel_id,
+        message,
+        skip_log=True,
+        unfurl_links=unfurl_links,
+        unfurl_media=unfurl_media,
+        blocks=blocks,
+    )
+    if not result.get("ok"):
+        return {"ok": False, "channel": "", "ts": ""}
+    return {"ok": True, "channel": channel_id, "ts": result.get("ts", "")}
 
 
 @_register_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
@@ -1917,7 +1930,7 @@ async def send_group_dm(
     unfurl_links: bool = True,
     unfurl_media: bool = True,
     blocks: str = "",
-) -> bool:
+) -> dict:
     """Send a message to a group DM (multi-party direct message).
 
     Args:
@@ -1925,13 +1938,16 @@ async def send_group_dm(
         message: Message text to send
 
     Returns:
-        True if message sent successfully, False otherwise
+        A dict {"ok": bool, "channel": str, "ts": str}. On success, "channel" is the group DM's
+        channel ID and "ts" is the sent message's timestamp; together they identify the message,
+        e.g. pass them to post_message as channel_id and thread_ts to reply in a thread.
+        On failure both are empty strings.
     """
     _deny_if_read_only()
 
     if len(user_ids) < 2:
         log("Error: group DM requires at least 2 users")
-        return False
+        return {"ok": False, "channel": "", "ts": ""}
 
     users_str = ",".join(user_ids)
     user_mentions = ", ".join([f"<@{uid}>" for uid in user_ids])
@@ -1947,21 +1963,24 @@ async def send_group_dm(
     if not data or not data.get("ok"):
         error_msg = data.get("error", "Unknown error") if data else "No response from Slack API"
         log(f"Error opening group DM: {error_msg}")
-        return False
+        return {"ok": False, "channel": "", "ts": ""}
 
-    channel_id = data.get("channel", {}).get("id")
+    channel_id = (data.get("channel") or {}).get("id")
     if not channel_id:
         log("Error: No channel ID returned from conversations.open")
-        return False
+        return {"ok": False, "channel": "", "ts": ""}
 
-    return bool((await post_message(
+    result = await post_message(
         channel_id,
         message,
         skip_log=True,
         unfurl_links=unfurl_links,
         unfurl_media=unfurl_media,
         blocks=blocks,
-    )).get("ok"))
+    )
+    if not result.get("ok"):
+        return {"ok": False, "channel": "", "ts": ""}
+    return {"ok": True, "channel": channel_id, "ts": result.get("ts", "")}
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
