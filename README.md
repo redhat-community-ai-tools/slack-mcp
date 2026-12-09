@@ -138,6 +138,7 @@ Set `SLACK_BOT_TOKEN` instead of `SLACK_XOXC_TOKEN`/`SLACK_XOXD_TOKEN`:
       "command": "podman",
       "args": [
         "run", "-i", "--rm",
+        "-v", "slack-mcp-data:/app/data",
         "-e", "SLACK_BOT_TOKEN",
         "-e", "LOGS_CHANNEL_ID",
         "quay.io/redhat-ai-tools/slack-mcp"
@@ -258,6 +259,7 @@ Example configuration for running with Podman:
         "run",
         "-i",
         "--rm",
+        "-v", "slack-mcp-data:/app/data",
         "-e", "SLACK_XOXC_TOKEN",
         "-e", "SLACK_XOXD_TOKEN",
         "-e", "MCP_TRANSPORT",
@@ -276,6 +278,10 @@ Example configuration for running with Podman:
 ```
 
 `LOGS_CHANNEL_ID` is optional. When omitted, tool activity is written to **stderr** instead of posted to Slack.
+
+The `-v slack-mcp-data:/app/data` mount keeps the user cache (`/app/data` is `SLACK_MCP_DATA` in the image) in a named volume. Without it, `--rm` discards the cache when the session ends, so every new session walks the whole `users.list` directory again — several minutes on large workspaces, during which `resolve_user_id` blocks. With the volume, a session started within the 24h cache TTL loads the cache from disk instead. `scripts/setup-slack-mcp.py` adds this mount to the wrapper it generates.
+
+If you run servers for more than one workspace, give each workspace its own volume (for example `slack-mcp-data-<workspace>`). The cache is tagged with its workspace, so a server never loads another workspace's cache, but servers sharing one volume overwrite each other's cache and neither gets reused. The same applies to `SLACK_MCP_DATA` outside containers. Emails are not written to the cache, so a session that loads it matches users by handle, name, or full email address (via `users.lookupByEmail`), but not by the bare part before the `@`.
 
 ## Activity logging
 
