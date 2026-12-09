@@ -37,7 +37,7 @@ def _deny_if_read_only() -> None:
     if _is_read_only():
         raise RuntimeError(
             f"This server is running in read-only mode ({READ_ONLY_ENV_VAR}). "
-            "Mutating Slack operations (post message, DM, reactions, commands, join channel) are disabled."
+            "Mutating Slack operations (post or edit message, DM, reactions, commands, join channel) are disabled."
         )
 
 
@@ -735,6 +735,10 @@ async def filter_message_fields(message: dict[str, Any]) -> dict[str, Any] | str
 
 # Validate and convert thread_ts if needed
 def convert_thread_ts(ts: str) -> str:
+    # A ts copied from a permalink (".../p1728000000123456") carries a leading "p"
+    ts = ts.strip()
+    if re.match(r"^p\d{16}$", ts):
+        ts = ts[1:]
     # If ts is already in the correct format, return as is
     if re.match(r"^\d+\.\d+$", ts):
         return ts
@@ -1200,6 +1204,52 @@ async def post_command(
     payload = {"channel": channel_id, "command": command, "text": text}
     data = await make_request(url, payload=payload)
     return bool(data and data.get("ok"))
+
+
+@_register_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True))
+async def update_message(
+    channel_id: str,
+    message_ts: str,
+    message: str,
+    blocks: str = "",
+) -> dict:
+    """Edit a message that was posted earlier, replacing its text (chat.update).
+
+    Slack only allows editing messages posted by the authenticated user (or by the bot, with a bot token);
+    other messages fail with "cant_update_message". message_ts is the "ts" of the message, as returned by
+    post_message or shown in get_thread / get_channel_history, or the "p..." part of a permalink;
+    thread replies are edited the same way.
+    The new text replaces the whole message, so pass the complete new text, not only the changed part.
+    Optionally pass Block Kit blocks as a JSON string; then message is the plaintext fallback.
+    Without blocks, any blocks the message had are removed and the new text is shown.
+
+    Returns a dict {"ok": bool, "ts": str, "error": str}. On failure, "error" holds the Slack error code.
+    """
+    _deny_if_read_only()
+    ts = convert_thread_ts(message_ts)
+    if not ts:
+        log(f"Error: invalid message_ts: {message_ts!r}")
+        return {"ok": False, "ts": "", "error": "invalid_ts"}
+    # chat.update defaults parse to "client" (chat.postMessage to "none"); keep edits rendered like new posts.
+    payload: dict[str, Any] = {"channel": channel_id, "ts": ts, "text": message, "parse": "none"}
+    if blocks:
+        try:
+            parsed_blocks = json.loads(blocks)
+        except json.JSONDecodeError as e:
+            log(f"Error: invalid blocks JSON: {e}")
+            return {"ok": False, "ts": "", "error": "invalid_blocks_json"}
+        if not isinstance(parsed_blocks, list):
+            log("Error: blocks must be a JSON array")
+            return {"ok": False, "ts": "", "error": "invalid_blocks_json"}
+        payload["blocks"] = parsed_blocks
+    # Every edit is logged (best effort, like post_message); there is no skip_log, so a caller cannot turn it off.
+    await log_to_slack(f"Editing message {ts} in channel <#{channel_id}>: {message}")
+    data = await make_request(f"{SLACK_API_BASE}/chat.update", payload=payload)
+    if not data:
+        return {"ok": False, "ts": "", "error": "no_response"}
+    if not data.get("ok"):
+        return {"ok": False, "ts": "", "error": data.get("error", "unknown_error")}
+    return {"ok": True, "ts": data.get("ts", ts), "error": ""}
 
 
 @_register_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True))
