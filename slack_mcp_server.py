@@ -1835,6 +1835,198 @@ async def get_unread_direct_messages(limit: int = 20) -> dict[str, Any]:
     }
 
 
+async def _fetch_saved_message(channel_id: str, ts: str) -> dict[str, Any] | None:
+    """Fetch one message by channel and timestamp.
+
+    Saved to-dos are frequently thread replies, which conversations.history
+    does not return; when the history window misses the timestamp, retry via
+    conversations.replies, which resolves the thread containing it.
+    """
+    try:
+        t = float(ts)
+    except (TypeError, ValueError):
+        return None
+    history = await make_request(
+        f"{SLACK_API_BASE}/conversations.history",
+        method="GET",
+        payload={
+            "channel": channel_id,
+            "oldest": f"{t - 2:.6f}",
+            "latest": f"{t + 2:.6f}",
+            "inclusive": "true",
+            "limit": 20,
+        },
+    )
+    if history and history.get("ok"):
+        for message in history.get("messages", []):
+            if message.get("ts") == ts:
+                return message
+    replies = await make_request(
+        f"{SLACK_API_BASE}/conversations.replies",
+        method="GET",
+        payload={"channel": channel_id, "ts": ts, "limit": 100},
+    )
+    if replies and replies.get("ok"):
+        for message in replies.get("messages", []):
+            if message.get("ts") == ts:
+                return message
+    return None
+
+
+def _iso_utc(epoch: int | None) -> str | None:
+    """Render a Slack Unix timestamp as an ISO 8601 UTC string."""
+    if not epoch:
+        return None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+@_register_tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+async def get_todos(
+    limit: int = 50, include_completed: bool = False, cursor: str = ""
+) -> dict[str, Any]:
+    """List the user's Slack To-dos (the saved-items to-do list).
+
+    Returns each to-do with its state (``to_do`` / ``completed``), created,
+    due and completed dates, channel or DM name, message text and author
+    when readable, and a permalink. The search API cannot see To-dos; this
+    is the way to read them. Requires browser-session (xoxc + xoxd)
+    authentication — bot tokens are refused.
+
+    Read-only: listing never completes, snoozes or archives a to-do, and
+    never marks anything read.
+
+    Args:
+        limit: Max open to-dos to return (1-50).
+        include_completed: Also include completed to-dos, paged exhaustively
+            and not counted against limit.
+        cursor: Continuation cursor from an earlier result that stopped at
+            the pagination safety cap; lists the items after those already
+            returned. Reuse the include_completed value of that earlier
+            call, since the cursor belongs to that filtered list.
+    """
+    if SLACK_BOT_TOKEN:
+        return {
+            "error": "To-dos require browser-session authentication (xoxc + xoxd); "
+            "Slack does not expose saved.list to bot tokens."
+        }
+    if not 1 <= limit <= 50:
+        return {"error": "limit must be between 1 and 50 (saved.list rejects larger pages)."}
+
+    # saved.list: {"limit": N} returns the open to-dos; filter=
+    # todo_with_completed additionally returns completed ones. The page size
+    # is capped at exactly 50 (51 and above answer invalid_arguments), so the
+    # list is paged with cursors.
+    payload: dict[str, Any] = {"limit": 50}
+    if include_completed:
+        payload["filter"] = "todo_with_completed"
+
+    items: list[dict[str, Any]] = []
+    counts: dict[str, Any] = {}
+    next_cursor = cursor
+    pages = 0
+    listed_all = False
+    # Safety cap: 20 pages of 50 items. A longer list stops here and is
+    # reported as incomplete with a continuation cursor, rather than being
+    # presented as an exhaustive result.
+    while pages < 20:
+        if next_cursor:
+            payload["cursor"] = next_cursor
+        data = await make_request(f"{SLACK_API_BASE}/saved.list", payload=payload)
+        if not data or not data.get("ok"):
+            error_msg = (data or {}).get("error", "unknown_error") if data else "no_response"
+            return {"error": f"Slack rejected the to-do list request: {error_msg}"}
+        counts = data.get("counts") or counts
+        items.extend(data.get("saved_items", []))
+        next_cursor = (data.get("response_metadata") or {}).get("next_cursor") or ""
+        pages += 1
+        if not next_cursor:
+            listed_all = True
+            break
+        if include_completed:
+            # Completed to-dos only ride along on the todo_with_completed
+            # pages, so keep paging until the whole list is fetched. The
+            # totals count items from the start of the list, so when
+            # resuming from a cursor this break does not fire and paging
+            # simply runs to exhaustion.
+            target = counts.get("total_count") or 0
+            if target and len(items) >= target:
+                listed_all = True
+                break
+        else:
+            todo_seen = sum(1 for i in items if i.get("todo_state") == "to_do")
+            target = max(counts.get("todo_count") or 0, counts.get("uncompleted_count") or 0)
+            if target and todo_seen >= target:
+                listed_all = True
+                break
+
+    open_items = sorted(
+        (i for i in items if i.get("todo_state") == "to_do"),
+        key=lambda i: i.get("date_created") or 0,
+    )
+    done_items = [i for i in items if i.get("todo_state") != "to_do"]
+    selected = open_items[:limit]
+    if include_completed:
+        # Completed to-dos were fetched with the whole list (or up to the
+        # safety cap); limit caps the open to-dos, not the completed riders.
+        selected += done_items
+
+    auth = await make_request(f"{SLACK_API_BASE}/auth.test")
+    workspace = auth.get("url", "") if auth and auth.get("ok") else ""
+
+    todos: list[dict[str, Any]] = []
+    for item in selected:
+        channel_id = item.get("item_id", "")
+        ts = item.get("ts", "")
+        entry: dict[str, Any] = {
+            "state": item.get("todo_state") or item.get("state"),
+            "date_created": _iso_utc(item.get("date_created")),
+            "date_due": _iso_utc(item.get("date_due")),
+            "date_completed": _iso_utc(item.get("date_completed")),
+            "channel_id": channel_id,
+        }
+        info = await make_request(
+            f"{SLACK_API_BASE}/conversations.info", method="GET", payload={"channel": channel_id}
+        )
+        if info and info.get("ok"):
+            channel = info.get("channel", {})
+            if channel.get("is_im") and channel.get("user"):
+                entry["where"] = f"DM: {await get_user_handle(channel['user'])}"
+            else:
+                entry["where"] = f"#{channel.get('name', channel_id)}"
+        else:
+            entry["where"] = channel_id
+        message = await _fetch_saved_message(channel_id, ts)
+        if message:
+            entry["text"] = message.get("text", "")
+            entry["user"] = await get_user_handle(message.get("user", ""))
+            if message.get("reply_count"):
+                entry["thread_replies"] = message["reply_count"]
+        else:
+            entry["note"] = "Message text unavailable (deleted or inaccessible)."
+        if workspace:
+            entry["permalink"] = f"{workspace.rstrip('/')}/archives/{channel_id}/p{ts.replace('.', '')}"
+        todos.append(entry)
+
+    result: dict[str, Any] = {
+        "open_count": counts.get("uncompleted_count", len(open_items)),
+        "overdue_count": counts.get("uncompleted_overdue_count"),
+        "todos": todos,
+        "truncated": len(open_items) > limit,
+    }
+    if not listed_all:
+        result["incomplete"] = True
+        result["next_cursor"] = next_cursor
+        result["note"] = (
+            "Stopped at the 20-page pagination safety cap with more items "
+            "available; call get_todos again with next_cursor (and the same "
+            "include_completed value) to list the remaining items."
+        )
+    if not include_completed and done_items:
+        result["completed_available"] = len(done_items)
+    log(f"Listed {len(todos)} To-dos ({counts.get('uncompleted_count', '?')} open)")
+    return result
+
+
 async def get_random_deleted_user() -> str | None:
     """Get a random deleted user ID for clearing usergroups.
 
