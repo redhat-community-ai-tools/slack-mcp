@@ -168,6 +168,12 @@ async def _lifespan(app: "MCPServer"):
         )
         yield {}
         return
+    if not _has_server_side_token():
+        # Per-request header auth: there is no token to walk users.list with until a
+        # request arrives, so resolve_user_id fetches the directory on first use.
+        log("slack-mcp: no server-side Slack token; skipping startup user-directory warmup")
+        yield {}
+        return
 
     async def _warmup():
         """Fetch and cache the full user directory in the background at startup."""
