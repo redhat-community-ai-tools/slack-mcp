@@ -1,11 +1,12 @@
 import argparse
+import contextvars
 import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 import httpx
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.server import TransportSecuritySettings
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 import re
 import asyncio
@@ -77,7 +78,7 @@ if _args.read_only:
 
 
 def _register_tool(annotations):
-    if annotations.readOnlyHint is False and _is_read_only():
+    if annotations.read_only_hint is False and _is_read_only():
         return lambda f: f
     return mcp.tool(annotations=annotations)
 
@@ -158,13 +159,19 @@ _user_cache_gen: int = 0
 _foreground_waiting = asyncio.Event()
 
 @asynccontextmanager
-async def _lifespan(app: "FastMCP"):
+async def _lifespan(app: "MCPServer"):
     """Warm the reverse-user cache in the background on server startup."""
     if not _is_warmup_enabled():
         log(
             f"slack-mcp: startup user-directory warmup disabled via {WARMUP_ENV_VAR}; "
             "resolve_user_id will fetch the directory on first use instead"
         )
+        yield {}
+        return
+    if not _has_server_side_token():
+        # Per-request header auth: there is no token to walk users.list with until a
+        # request arrives, so resolve_user_id fetches the directory on first use.
+        log("slack-mcp: no server-side Slack token; skipping startup user-directory warmup")
         yield {}
         return
 
@@ -179,7 +186,20 @@ async def _lifespan(app: "FastMCP"):
     yield {}
     task.cancel()
 
-mcp = FastMCP("slack", lifespan=_lifespan)
+# The HTTP request behind the MCP message being handled. mcp 2.x has no global
+# get_context(), so a middleware publishes it for make_request (per-request auth headers).
+_current_http_request: contextvars.ContextVar[Any] = contextvars.ContextVar("current_http_request", default=None)
+
+
+async def _publish_http_request(ctx, call_next):
+    token = _current_http_request.set(getattr(ctx, "request", None))
+    try:
+        return await call_next(ctx)
+    finally:
+        _current_http_request.reset(token)
+
+
+mcp = MCPServer("slack", lifespan=_lifespan, middleware=[_publish_http_request])
 
 
 def _get_session_tokens_from_env() -> tuple[str, str] | None:
@@ -216,7 +236,11 @@ async def make_request(
         }
         cookies = {"d": xoxd_token}
     elif MCP_TRANSPORT != "stdio":
-        request_headers = mcp.get_context().request_context.request.headers
+        http_request = _current_http_request.get()
+        if http_request is None:
+            log("Error: no server-side tokens and no HTTP request headers to authenticate with")
+            return None
+        request_headers = http_request.headers
         if "X-Slack-Bot-Token" in request_headers:
             bot_token = request_headers["X-Slack-Bot-Token"]
             headers = {
@@ -2173,16 +2197,23 @@ def main() -> None:
             f"slack-mcp: read-only mode is active ({READ_ONLY_ENV_VAR}); "
             "write tools are not registered; audit lines go to stderr only."
         )
-    if MCP_TRANSPORT != "stdio":
-        host = os.environ.get("FASTMCP_HOST", "0.0.0.0")
-        port = int(os.environ.get("FASTMCP_PORT", "8000"))
-        allowed_hosts = os.environ.get("ALLOWED_HOSTS", "")
-        mcp.settings.host = host
-        mcp.settings.port = port
-        mcp.settings.transport_security.allowed_hosts += [
-                h.strip() for h in allowed_hosts.split(",") if h.strip()
-        ]
-    mcp.run(transport=MCP_TRANSPORT)
+    if MCP_TRANSPORT == "stdio":
+        mcp.run(transport="stdio")
+        return
+    allowed_hosts = os.environ.get("ALLOWED_HOSTS", "")
+    # Same Host/Origin checks as under mcp 1.x: localhost plus ALLOWED_HOSTS.
+    transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"]
+        + [h.strip() for h in allowed_hosts.split(",") if h.strip()],
+        allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+    )
+    mcp.run(
+        transport=MCP_TRANSPORT,
+        host=os.environ.get("FASTMCP_HOST", "0.0.0.0"),
+        port=int(os.environ.get("FASTMCP_PORT", "8000")),
+        transport_security=transport_security,
+    )
 
 
 if __name__ == "__main__":

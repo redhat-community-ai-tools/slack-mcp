@@ -43,6 +43,7 @@ class TestLifespanWarmup:
     @pytest.mark.asyncio
     async def test_lifespan_runs_fetch_when_warmup_enabled(self, monkeypatch):
         monkeypatch.delenv(sms.WARMUP_ENV_VAR, raising=False)
+        monkeypatch.setattr(sms, "_has_server_side_token", lambda: True)
         started = asyncio.Event()
         calls = []
 
@@ -55,3 +56,14 @@ class TestLifespanWarmup:
             async with sms._lifespan(sms.mcp):
                 await asyncio.wait_for(started.wait(), timeout=1.0)
         assert calls, "expected _fetch_all_users to run during lifespan warmup"
+
+    @pytest.mark.asyncio
+    async def test_lifespan_skips_fetch_without_server_side_token(self, monkeypatch):
+        # Header-auth deployments have no token at startup, so a warmup could only fail.
+        monkeypatch.delenv(sms.WARMUP_ENV_VAR, raising=False)
+        monkeypatch.setattr(sms, "_has_server_side_token", lambda: False)
+        fetch = AsyncMock(return_value=[])
+        with patch.object(sms, "_fetch_all_users", new=fetch):
+            async with sms._lifespan(sms.mcp):
+                await asyncio.sleep(0.1)
+        fetch.assert_not_called()

@@ -96,6 +96,7 @@ async def test_on_demand_call_promotes_in_progress_paced_walk(monkeypatch):
 @pytest.mark.asyncio
 async def test_warmup_uses_paced_walk(monkeypatch):
     monkeypatch.delenv(sms.WARMUP_ENV_VAR, raising=False)
+    monkeypatch.setattr(sms, "_has_server_side_token", lambda: True)
     called = asyncio.Event()
     kwargs_seen = {}
 
