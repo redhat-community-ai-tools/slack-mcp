@@ -20,6 +20,11 @@ This MCP server transforms your Slack workspace into an AI-accessible environmen
 **Channel Management**
 
 - List, join, create, and rename channels
+- List personal sidebar sections, including the section Slack flags as starred,
+  with channel membership when the session returns it (some sessions return
+  section metadata only, so an empty channel list is never taken as an empty
+  section; browser-session auth only; uses Slack's `users.channelSections.list`
+  endpoint, which is not part of the public Web API)
 - Look up channel IDs by name
 - Invite users to channels
 
@@ -133,6 +138,7 @@ Set `SLACK_BOT_TOKEN` instead of `SLACK_XOXC_TOKEN`/`SLACK_XOXD_TOKEN`:
       "command": "podman",
       "args": [
         "run", "-i", "--rm",
+        "-v", "slack-mcp-data:/app/data",
         "-e", "SLACK_BOT_TOKEN",
         "-e", "LOGS_CHANNEL_ID",
         "quay.io/redhat-ai-tools/slack-mcp"
@@ -157,7 +163,7 @@ For agents or automation that should **browse and search** Slack without posting
 - **Environment variable:** set `SLACK_MCP_READ_ONLY` to a truthy value (`1`, `true`, `yes`, or `on`, case-insensitive).
 - **CLI:** pass `--read-only` when starting the server (e.g. `slack-mcp --read-only`, equivalent to setting the variable).
 
-In read-only mode, tools that mutate Slack state (`post_message`, `send_dm`, `post_command`, `add_reaction`, `join_channel`) raise a clear error. Read tools (history, search, threads, `whoami`, channel listing, cache refresh helpers, and so on) behave as usual. Tool activity that would normally be mirrored to `LOGS_CHANNEL_ID` is written to **stderr** instead.
+In read-only mode, tools that mutate Slack state (`post_message`, `update_message`, `send_dm`, `post_command`, `add_reaction`, `join_channel`) raise a clear error. Read tools (history, search, threads, `whoami`, channel listing, cache refresh helpers, and so on) behave as usual. Tool activity that would normally be mirrored to `LOGS_CHANNEL_ID` is written to **stderr** instead.
 
 On startup, the server logs a line to stderr when read-only mode is active.
 
@@ -222,7 +228,9 @@ To keep tokens in the MCP config instead of a file, pass them in `env`:
 
 A bot token works the same way — set `SLACK_BOT_TOKEN` in `env` instead of the `xoxc`/`xoxd` pair. If the client does not inherit your PATH, use the absolute path (`~/.local/bin/slack-mcp` after `uv tool install`), or launch via `uv run --directory /path/to/slack-mcp slack-mcp`.
 
-The user cache and the default `tokens.env` live under `~/.local/share/slack-mcp/` (override with `SLACK_MCP_DATA`).
+The user cache and the default `tokens.env` live under `~/.local/share/slack-mcp/` (override with `SLACK_MCP_DATA`). The user caches are tagged with the Slack workspace of the server's token (from `auth.test`), so a server never loads a cache written for another workspace; it fetches its own directory instead.
+
+On startup the server warms a reverse user cache in the background by walking the whole workspace directory via `users.list` (needed by `resolve_user_id` for name/handle lookups). On large workspaces this walk takes several minutes and can trip Slack's rate limits (`users.list` is Tier 2, ~20 req/min), especially when several sessions start at once. To skip the startup walk, set `SLACK_MCP_WARMUP=off` — `resolve_user_id` then fetches the directory on first use instead, and everything else (reading history, rendering handles, posting) is unaffected.
 
 Claude Code (bot token):
 
@@ -251,6 +259,7 @@ Example configuration for running with Podman:
         "run",
         "-i",
         "--rm",
+        "-v", "slack-mcp-data:/app/data",
         "-e", "SLACK_XOXC_TOKEN",
         "-e", "SLACK_XOXD_TOKEN",
         "-e", "MCP_TRANSPORT",
@@ -269,6 +278,10 @@ Example configuration for running with Podman:
 ```
 
 `LOGS_CHANNEL_ID` is optional. When omitted, tool activity is written to **stderr** instead of posted to Slack.
+
+The `-v slack-mcp-data:/app/data` mount keeps the user cache (`/app/data` is `SLACK_MCP_DATA` in the image) in a named volume. Without it, `--rm` discards the cache when the session ends, so every new session walks the whole `users.list` directory again — several minutes on large workspaces, during which `resolve_user_id` blocks. With the volume, a session started within the 24h cache TTL loads the cache from disk instead. `scripts/setup-slack-mcp.py` adds this mount to the wrapper it generates.
+
+If you run servers for more than one workspace, give each workspace its own volume (for example `slack-mcp-data-<workspace>`). The cache is tagged with its workspace, so a server never loads another workspace's cache, but servers sharing one volume overwrite each other's cache and neither gets reused. The same applies to `SLACK_MCP_DATA` outside containers. Emails are not written to the cache, so a session that loads it matches users by handle, name, or full email address (via `users.lookupByEmail`), but not by the bare part before the `@`.
 
 ## Activity logging
 

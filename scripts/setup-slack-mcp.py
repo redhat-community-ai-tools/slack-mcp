@@ -36,6 +36,7 @@ WRAPPER_SCRIPT = INSTALL_DIR / "run-slack-mcp.sh"
 CLAUDE_SETTINGS = Path.home() / ".claude.json"
 
 MCP_IMAGE       = "quay.io/redhat-ai-tools/slack-mcp"
+CACHE_VOLUME    = "slack-mcp-data"  # named volume mounted at /app/data (SLACK_MCP_DATA in the image)
 MCP_SERVER_NAME = "slack"
 PROFILE_DIR     = Path.home() / ".slack-token-extractor" / "browser-profile"
 
@@ -451,7 +452,10 @@ source "$TOKENS"
 export SLACK_XOXC_TOKEN="${{SLACK_MCP_XOXC_TOKEN}}"
 export SLACK_XOXD_TOKEN="${{SLACK_MCP_XOXD_TOKEN}}"
 
+# Keep the user-directory cache in a named volume so it survives --rm and
+# each new session does not re-walk users.list from scratch.
 exec {runtime} run -i --rm \\
+  -v {CACHE_VOLUME}:/app/data \\
 {env_block}
   {MCP_IMAGE}
 """
