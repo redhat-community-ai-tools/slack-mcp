@@ -173,7 +173,7 @@ For Podman or Docker, add `-e SLACK_MCP_READ_ONLY=true` (and the matching key in
 
 Prefer not to run a container? Install slack-mcp as a [uv](https://docs.astral.sh/uv/) tool. This puts a `slack-mcp` command on your PATH that runs the server directly.
 
-Requires uv and Python ≥ 3.10.
+Requires uv and Python ≥ 3.11.
 
 ```bash
 # from a clone of this repo
